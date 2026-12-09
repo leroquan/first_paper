@@ -1,3 +1,4 @@
 */__pycache__/*
 *.out
 *.pyc
+eddies/02-create_catalogues/*.log
