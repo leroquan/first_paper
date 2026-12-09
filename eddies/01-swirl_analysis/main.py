@@ -60,6 +60,22 @@ def get_str_current_time():
     return datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def faces_to_centres(a, axis, n_centres):
+    """Average C-grid face values onto cell centres along `axis`.
+
+    If only the first face of each cell is stored (len == n_centres, e.g. xmitgcm XG/YG,
+    or Zl when the chunk reaches the lake bed), the missing last face is set to 0
+    (closed boundary / no flow through the bed).
+    """
+    if a.shape[axis] == n_centres:
+        pad = [(0, 0)] * a.ndim
+        pad[axis] = (0, 1)
+        a = np.pad(a, pad)
+    lo = np.take(a, np.arange(n_centres), axis=axis)
+    hi = np.take(a, np.arange(1, n_centres + 1), axis=axis)
+    return 0.5 * (lo + hi)
+
+
 def compute_eddy_catalogue(
         u, v, theta,
         ke_slice,
@@ -702,29 +718,23 @@ def create_chunked_tasks(
 
                 # Time data loading - load ENTIRE CHUNK at once
                 load_start = time.time()
-                uvel_chunk = ds.UVEL.isel(
-                    time=slice(t_start, t_end), Z=slice(d_start, d_end)
-                ).values
-                vvel_chunk = ds.VVEL.isel(
-                    time=slice(t_start, t_end), Z=slice(d_start, d_end)
-                ).values
-                wvel_chunk = ds.WVEL.isel(
-                    time=slice(t_start, t_end), Zl=slice(d_start, d_end)
-                ).values
-                theta_chunk = ds.THETA.isel(
-                    time=slice(t_start, t_end), Z=slice(d_start, d_end)
-                ).values
-                # Keep raw horizontal velocities for lake-wide statistics.
-                raw_ds = swirl_input_data.ds_mitgcm
-                if ds is raw_ds:
-                    raw_uvel_chunk, raw_vvel_chunk = uvel_chunk, vvel_chunk
-                else:
-                    raw_uvel_chunk = raw_ds.UVEL.isel(
-                        time=slice(t_start, t_end), Z=slice(d_start, d_end)
-                    ).values
-                    raw_vvel_chunk = raw_ds.VVEL.isel(
-                        time=slice(t_start, t_end), Z=slice(d_start, d_end)
-                    ).values
+                t_sl = slice(t_start, t_end)
+                z_sl = slice(d_start, d_end)
+                n_z = d_end - d_start
+                n_y = ds.THETA.shape[-2]
+                n_x = ds.THETA.shape[-1]
+
+                # Raw C-grid fields: u on west faces, v on south faces, w on top faces
+                raw_uvel_chunk = ds.UVEL.isel(time=t_sl, Z=z_sl).values
+                raw_vvel_chunk = ds.VVEL.isel(time=t_sl, Z=z_sl).values
+                # one extra Zl level = bottom face of the deepest cell in the chunk
+                raw_wvel_chunk = ds.WVEL.isel(time=t_sl, Zl=slice(d_start, d_end + 1)).values
+                theta_chunk = ds.THETA.isel(time=t_sl, Z=z_sl).values
+
+                # Cell-centred velocities (dims: time, Z, Y, X)
+                uvel_chunk = faces_to_centres(raw_uvel_chunk, axis=3, n_centres=n_x)
+                vvel_chunk = faces_to_centres(raw_vvel_chunk, axis=2, n_centres=n_y)
+                wvel_chunk = faces_to_centres(raw_wvel_chunk, axis=1, n_centres=n_z)
                 total_load_time = time.time() - load_start
 
                 mem_after_load = process.memory_info().rss / 1024**3
@@ -826,7 +836,7 @@ def create_chunked_tasks(
 
                 # After deletion
                 del uvel_chunk, vvel_chunk, wvel_chunk, theta_chunk
-                del raw_uvel_chunk, raw_vvel_chunk
+                del raw_uvel_chunk, raw_vvel_chunk, raw_wvel_chunk
                 gc.collect()
                 gc.collect()
                 gc.collect()

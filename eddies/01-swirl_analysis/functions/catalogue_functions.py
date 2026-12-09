@@ -1,3 +1,6 @@
+import numpy as np
+
+
 def compute_ke_snapshot(uvel, vvel, wvel, dx, dy, dz, rho=1000.0):
     ke = 0.5 * rho * (uvel ** 2 + vvel ** 2 + wvel ** 2) * dx * dy * dz  # This gives J per cell
 
@@ -24,6 +27,7 @@ def extract_eddy_data(indices_eddy, eddy, date, depth, dz, ke_grid_megajoules, s
         'depth_[m]': depth,
         'xc': eddy.center[0],
         'yc': eddy.center[1],
+        'rortex': np.mean(eddy.rortex),
         'surface_area_[m2]': float(surface_area),
         'volume_slice_[m3]': float(surface_area * dz),
         'rotation_direction': translate_rotation_direction(eddy.orientation),

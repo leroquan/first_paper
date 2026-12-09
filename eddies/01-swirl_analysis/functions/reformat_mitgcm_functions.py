@@ -18,11 +18,9 @@ def center_mitgcm_results(ds):
                .rename({"YG": "YC"}))
     v_shift['YC'] = ds['YC']
 
-    w_shift = (ds['WVEL']
-               .shift(Zl=1).fillna(0)  # shift to get a 0 at the surface
-               .rolling(Zl=2, center=False).mean()
-               .shift(Zl=-1)  # shift back
-               .rename({"Zl": "Z"}))
+    w = ds['WVEL']
+    w_below = w.shift(Zl=-1).fillna(0)  # w at the bottom face of each cell (0 at the lake bed)
+    w_shift = (0.5 * (w + w_below)).rename({"Zl": "Z"})
     w_shift['Z'] = ds['Z']
 
     return u_shift, v_shift, w_shift
@@ -44,7 +42,7 @@ def reformat_mitgcm_results(ds, times, depths, grid_folder, nodata=-999.0):
 
     # Optional rotation
     if "rotation" in grid.parameters:
-        angle_in_degrees = -grid.parameters['rotation']
+        angle_in_degrees = grid.parameters['rotation']
         u, v = rotate_mitgcm_results(angle_in_degrees, u_shift, v_shift)
         w = w_shift
     else:
@@ -54,8 +52,10 @@ def reformat_mitgcm_results(ds, times, depths, grid_folder, nodata=-999.0):
     print(f"Applying nodata mask")
     theta = ds['THETA']
     mask = (theta == 0.0) | np.isnan(theta)
-    for arr in [theta, w, u, v]:
-        arr = arr.where(~mask, nodata)
+    theta = theta.where(~mask, nodata)
+    u = u.where(~mask, nodata)
+    v = v.where(~mask, nodata)
+    w = w.where(~mask, nodata)
 
     # Build dataset
     print(f"Building dataset")

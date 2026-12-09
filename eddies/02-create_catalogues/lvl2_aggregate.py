@@ -1,94 +1,52 @@
 # %%
 import argparse
 import os
-#import dask.bag as db
 import pandas as pd
 import numpy as np
-#from scipy.spatial import cKDTree
-
-parser = argparse.ArgumentParser()
-parser.add_argument("lake_name", type=str)
-args = parser.parse_args()
-lake = args.lake_name
-
-folder_path = rf"/storage/alplakes_test/{lake}_100m_2025/outputs_swirl"
-input_folder = os.path.join(folder_path, "eddy_catalogues_final")
-
-output_folder = os.path.join(folder_path, "eddy_catalogues_final")
-os.makedirs(output_folder, exist_ok=True)
-output_path = os.path.join(output_folder, "lvl2.csv")
-
-
-dist_threshold = 10 # number of cells
-time_threshold = 2 # number of timestep
-timestep_in_seconds = 3600
-
-# # Import catalogue lvl1
-
-level1_csv_path = os.path.join(input_folder, "lvl1.csv")
-level1_data = pd.read_csv(level1_csv_path)
-
-
-level1_data = level1_data.copy()
-level1_data['parsed_date'] = pd.to_datetime(level1_data['date'])
-level1_data['time_index'] = level1_data['time_index'].round(0).astype(int)
-
-# # Create catalogue lvl2
 
 def track_eddies_level2(
     level1_data: pd.DataFrame,
     dist_threshold: float,
     time_threshold: int,
 ):
-    df = level1_data.sort_values("time_index").copy()
-    df["id_next"] = None
-
-    groups = dict(tuple(df.groupby("time_index")))
+    df = level1_data.sort_values("time_index")
+    # Store positions rather than a full dataframe copy for every time step.
+    groups = df.groupby("time_index", sort=False).indices
+    ids = df["id"].to_numpy()
+    x = df["xc_mean"].to_numpy()
+    y = df["yc_mean"].to_numpy()
+    rotation = df["rotation_direction"].to_numpy()
+    dmin = df["depth_min_[m]"].to_numpy()
+    dmax = df["depth_max_[m]"].to_numpy()
+    next_ids = np.full(len(df), None, dtype=object)
     dist2_thr = dist_threshold ** 2
 
-    for t, df_t in groups.items():
-
-        ids_t = df_t["id"].values
-        x_t = df_t["xc_mean"].values
-        y_t = df_t["yc_mean"].values
-        rot_t = df_t["rotation_direction"].values
-        dmin_t = df_t["depth_min_[m]"].values
-        dmax_t = df_t["depth_max_[m]"].values
-
+    for step, (t, positions) in enumerate(groups.items(), start=1):
         for dt in range(1, time_threshold + 1):
-            if t + dt not in groups:
+            candidates = groups.get(t + dt)
+            if candidates is None:
                 continue
-
-            df_n = groups[t + dt]
-
-            dx = df_n["xc_mean"].values[:, None] - x_t
-            dy = df_n["yc_mean"].values[:, None] - y_t
-            dist2 = dx * dx + dy * dy
-
-            dist_ok = dist2 < dist2_thr
-
-            depth_ok = (
-                (df_n["depth_min_[m]"].values[:, None] <= dmax_t)
-                &
-                (df_n["depth_max_[m]"].values[:, None] >= dmin_t)
-            )
-
-            rot_ok = (
-                df_n["rotation_direction"].values[:, None] == rot_t
-            )
-
-            valid = dist_ok & depth_ok & rot_ok
-
-            for j, ref_id in enumerate(ids_t):
-                if df.loc[df["id"] == ref_id, "id_next"].notna().any():
+            xn, yn = x[candidates], y[candidates]
+            rn = rotation[candidates]
+            dmin_n, dmax_n = dmin[candidates], dmax[candidates]
+            for pos in positions:
+                if next_ids[pos] is not None:
                     continue
+                # Linear-size temporary arrays instead of pairwise matrices.
+                dx = xn - x[pos]
+                dy = yn - y[pos]
+                valid = (
+                    (dx * dx + dy * dy < dist2_thr)
+                    & (dmin_n <= dmax[pos])
+                    & (dmax_n >= dmin[pos])
+                    & (rn == rotation[pos])
+                )
+                matches = np.flatnonzero(valid)
+                if matches.size:
+                    next_ids[pos] = ids[candidates[matches[0]]]
+        print(f"Tracked time step {step}/{len(groups)} (time_index={t})", flush=True)
 
-                matches = np.where(valid[:, j])[0]
-                if matches.size > 0:
-                    df.loc[df["id"] == ref_id, "id_next"] = (
-                        df_n.iloc[matches[0]]["id"]
-                    )
-
+    df["id_next"] = next_ids
     return df
 
 
@@ -103,36 +61,32 @@ def build_trajectories(df: pd.DataFrame):
     pointed_to = set(next_map.values())
     starts = [i for i in next_map.keys() if i not in pointed_to]
 
-    trajectories = []
-    visited = []
+    visited = set()
 
     for start in starts:
         traj = [start]
         current = start
-        visited.append(start)
+        visited.add(start)
 
         while current in next_map:
             nxt = next_map[current]
             if nxt in visited:
                 break
             traj.append(nxt)
-            visited.append(nxt)
+            visited.add(nxt)
             current = nxt
 
-        trajectories.append(traj)
-
-    return trajectories
+        yield traj
 
 
 
-def build_level2_dataframe(level1_data: pd.DataFrame, trajectories):
-    rows = []
+def iter_level2_rows(level1_data: pd.DataFrame, trajectories):
+    indexed = level1_data.set_index("id", drop=False)
 
     for i, traj in enumerate(trajectories):
 
         aggregated_data = (
-            level1_data
-            .loc[level1_data["id"].isin(traj)]
+            indexed.loc[traj]
             .sort_values("time_index")
         )
 
@@ -141,7 +95,7 @@ def build_level2_dataframe(level1_data: pd.DataFrame, trajectories):
             - aggregated_data["time_index"].iloc[0]
         )
 
-        rows.append({
+        yield {
             "id": i,
             "id_lvl1": aggregated_data["id"].tolist(),
             "time_indices(t)": aggregated_data["time_index"].tolist(),
@@ -155,30 +109,49 @@ def build_level2_dataframe(level1_data: pd.DataFrame, trajectories):
             "kinetic_energy(t)_[MJ]":
                 aggregated_data["kinetic_energy_eddy_[MJ]"].tolist(),
             "lifespan_[h]": lifespan,
-        })
-
-    return pd.DataFrame(rows)
+        }
 
 
 
-tracked = track_eddies_level2(
-    level1_data,
-    dist_threshold,
-    time_threshold
-)
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("lake_name", type=str)
+    args = parser.parse_args()
+    folder = os.path.join(
+        f"/storage/alplakes_test/{args.lake_name}_100m_2025/outputs_swirl",
+        "eddy_catalogues_final",
+    )
+    input_path = os.path.join(folder, "lvl1.csv")
+    output_path = os.path.join(folder, "lvl2.csv")
+    columns = [
+        "id", "time_index", "date", "xc_mean", "yc_mean",
+        "depth_min_[m]", "depth_max_[m]", "volume_[m3]",
+        "rotation_direction", "kinetic_energy_eddy_[MJ]",
+    ]
+    print(f"Loading required columns from {input_path}", flush=True)
+    level1_data = pd.read_csv(input_path, usecols=columns)
+    level1_data["time_index"] = level1_data["time_index"].round(0).astype(int)
+    tracked = track_eddies_level2(level1_data, dist_threshold=10, time_threshold=2)
+    del level1_data
 
-trajectories = build_trajectories(tracked)
+    # Keep the existing catalogue intact until the entire run succeeds.
+    import csv
+    temporary_path = output_path + ".tmp"
+    with open(temporary_path, "w", newline="") as output:
+        writer = None
+        count = 0
+        for row in iter_level2_rows(tracked, build_trajectories(tracked)):
+            if writer is None:
+                writer = csv.DictWriter(output, fieldnames=list(row))
+                writer.writeheader()
+            writer.writerow(row)
+            count += 1
+            if count % 1000 == 0:
+                output.flush()
+                print(f"Wrote {count:,} trajectories", flush=True)
+    os.replace(temporary_path, output_path)
+    print(f"Saved {count:,} trajectories to {output_path}", flush=True)
 
-eddy_rows_lvl2 = build_level2_dataframe(
-    tracked,
-    trajectories
-)
 
-
-# # Save
-eddy_rows_lvl2.to_csv(output_path, index=False)
-
-
-
-
-
+if __name__ == "__main__":
+    main()
